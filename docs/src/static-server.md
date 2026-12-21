@@ -75,6 +75,32 @@ HTTP.register!(router, "DELETE", "/v1/mcp") do request
 end
 ```
 
+## Per-request tools and resources
+
+By default all registered tools appear in `tools/list`. Set `listed=false` on
+a tool to omit it from discovery while keeping it callable by name.
+
+Pass a concrete `tool_filter(tool, context)` to
+`ModelContextProtocol.handle_static_jsonrpc_request` for each request.
+Return `true` to allow that tool. The filter applies to both discovery and
+direct calls, including calls to unlisted tools. A denied call returns the
+same JSON-RPC error as an unknown tool and the handler never runs.
+Authenticate the caller before dispatch and still check permissions for the
+specific arguments in your handler.
+
+Pass `resource_reader(resource, context)` to render text on demand. It runs
+only for a registered URI and must return a valid UTF-8 `String`. The URI,
+MIME type and metadata remain fixed. Check access before returning content.
+For example, a reader can call `ModelContextProtocol.mcp_app_html` with a
+shared template and the current request's settings. Treat raw HTML, CSS,
+and JavaScript as trusted inputs.
+
+If either callback throws, the client receives a generic internal error
+(`-32603`). Errors do not include the callback's exception text. See the
+[tools](https://modelcontextprotocol.io/specification/2025-11-25/server/tools)
+and [resources](https://modelcontextprotocol.io/specification/2025-11-25/server/resources)
+sections of the protocol.
+
 ## MCP Apps widgets
 
 An MCP App is an HTML widget that hosts such as Claude and ChatGPT render

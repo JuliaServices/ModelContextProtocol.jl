@@ -493,6 +493,41 @@ window.mcpApp = (function () {
 })();
 """
 
+# The only needles are lowercase ASCII end tags. A byte scan also works in a
+# native widget renderer without requiring the regular-expression runtime.
+function _contains_end_tag(text::AbstractString, tag::String)::Bool
+    bytes = codeunits(String(text))
+    for i in 1:(length(bytes) - ncodeunits(tag) + 1)
+        bytes[i] == UInt8('<') || continue
+        for j in 2:ncodeunits(tag)
+            b = bytes[i + j - 1]
+            UInt8('A') <= b <= UInt8('Z') && (b += 0x20)
+            b == codeunit(tag, j) || break
+            j == ncodeunits(tag) && return true
+        end
+    end
+    return false
+end
+
+function _write_html_escaped(io::IOBuffer, text::AbstractString)
+    for ch in String(text)
+        if ch == '&'
+            write(io, "&amp;")
+        elseif ch == '<'
+            write(io, "&lt;")
+        elseif ch == '>'
+            write(io, "&gt;")
+        elseif ch == '"'
+            write(io, "&quot;")
+        elseif ch == '\''
+            write(io, "&#39;")
+        else
+            write(io, ch)
+        end
+    end
+    return nothing
+end
+
 """
     mcp_app_html(; app_name, body, css="", script="", head="", app_version="1.0.0", title=app_name,
                  lang="en", color_scheme="light dark", init_timeout_ms=4000) -> String
@@ -531,38 +566,53 @@ function mcp_app_html(; app_name::AbstractString, body::AbstractString,
                       app_version::AbstractString="1.0.0",
                       title::AbstractString=app_name, lang::AbstractString="en",
                       color_scheme::AbstractString="light dark",
-                      init_timeout_ms::Integer=4000)
-    occursin(r"</style"i, css) && throw(ArgumentError("css must not contain a </style> sequence"))
-    for (label, text) in ("script" => script, "body html" => body)
-        occursin(r"</script"i, text) && throw(ArgumentError("$label must not contain a </script> sequence; escape it as <\\/script>"))
-    end
-    config = JSON.json(Dict{String,Any}(
-        "name" => String(app_name),
-        "version" => String(app_version),
-        "protocolVersion" => MCP_APPS_UI_PROTOCOL_VERSION,
-        "initTimeoutMs" => Int(init_timeout_ms),
-    ))
+                      init_timeout_ms::Integer=4000)::String
+    _contains_end_tag(css, "</style") &&
+        throw(ArgumentError("css must not contain a </style> sequence"))
+    _contains_end_tag(script, "</script") &&
+        throw(ArgumentError("script must not contain a </script> sequence; escape it as <\\/script>"))
+    _contains_end_tag(body, "</script") &&
+        throw(ArgumentError("body html must not contain a </script> sequence; escape it as <\\/script>"))
     io = IOBuffer()
-    print(io, "<!doctype html>\n<html lang=\"", lang, "\">\n<head>\n")
-    print(io, "<meta charset=\"utf-8\">\n")
-    print(io, "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n")
-    print(io, "<meta name=\"color-scheme\" content=\"", html_escape(color_scheme), "\">\n")
-    print(io, "<title>", html_escape(title), "</title>\n")
-    isempty(head) || print(io, head, "\n")
-    print(io, "<style>\n", css, "\n</style>\n")
-    print(io, "</head>\n<body>\n", body, "\n")
-    print(io, "<script>\nwindow.__MCP_APP_CONFIG__=", config, ";\n", MCP_APP_BOOTSTRAP_JS, "\n</script>\n")
-    isempty(script) || print(io, "<script>\n", script, "\n</script>\n")
-    print(io, "</body>\n</html>\n")
+    write(io, "<!doctype html>\n<html lang=\"")
+    _write_html_escaped(io, lang)
+    write(io, "\">\n<head>\n<meta charset=\"utf-8\">\n")
+    write(io, "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n")
+    write(io, "<meta name=\"color-scheme\" content=\"")
+    _write_html_escaped(io, color_scheme)
+    write(io, "\">\n<title>")
+    _write_html_escaped(io, title)
+    write(io, "</title>\n")
+    if !isempty(head)
+        write(io, String(head))
+        write(io, UInt8('\n'))
+    end
+    write(io, "<style>\n")
+    write(io, String(css))
+    write(io, "\n</style>\n</head>\n<body>\n")
+    write(io, String(body))
+    write(io, "\n<script>\nwindow.__MCP_APP_CONFIG__={\"name\":")
+    _static_write_json_string(io, String(app_name); in_script=true)
+    write(io, ",\"version\":")
+    _static_write_json_string(io, String(app_version); in_script=true)
+    write(io, ",\"protocolVersion\":")
+    _static_write_json_string(io, MCP_APPS_UI_PROTOCOL_VERSION; in_script=true)
+    write(io, ",\"initTimeoutMs\":")
+    print(io, Int(init_timeout_ms))
+    write(io, "};\n")
+    write(io, MCP_APP_BOOTSTRAP_JS)
+    write(io, "\n</script>\n")
+    if !isempty(script)
+        write(io, "<script>\n")
+        write(io, String(script))
+        write(io, "\n</script>\n")
+    end
+    write(io, "</body>\n</html>\n")
     return String(take!(io))
 end
 
-function html_escape(text::AbstractString)
-    return replace(String(text),
-        "&" => "&amp;",
-        "<" => "&lt;",
-        ">" => "&gt;",
-        "\"" => "&quot;",
-        "'" => "&#39;",
-    )
+function html_escape(text::AbstractString)::String
+    io = IOBuffer()
+    _write_html_escaped(io, text)
+    return String(take!(io))
 end

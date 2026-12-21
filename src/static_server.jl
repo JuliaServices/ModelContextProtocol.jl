@@ -36,7 +36,7 @@ end
     StaticMCPTool(; name, handler, title=nothing, description=nothing,
                   input_schema=JSON.JSONText("{\"type\":\"object\"}"),
                   annotations=JSON.JSONText("{}"), output_schema=nothing,
-                  meta=JSON.JSONText("{}"))
+                  meta=JSON.JSONText("{}"), listed=true)
 
 A tool whose handler has a concrete callable type. The server calls
 `handler(context::StaticMCPRequestContext, arguments::JSON.JSONText)` and
@@ -44,7 +44,9 @@ expects a [`StaticMCPToolResult`](@ref ModelContextProtocol.StaticMCPToolResult)
 
 `input_schema`, `annotations`, `output_schema`, and `meta` are raw JSON objects.
 `tools/list` sends `output_schema` as `outputSchema` when it is set, and `meta`
-as `_meta` when it is not empty. Use
+as `_meta` when it is not empty. Set `listed=false` to keep a tool callable via
+`tools/call` while omitting it from `tools/list` (for example behind a catalog
+discovery tool). A request filter still applies to direct calls. Use
 [`static_ui_tool_meta`](@ref ModelContextProtocol.static_ui_tool_meta) to link a
 tool to an MCP App widget.
 """
@@ -57,11 +59,14 @@ Base.@kwdef struct StaticMCPTool{H}
     annotations::JSON.JSONText=JSON.JSONText("{}")
     output_schema::Union{JSON.JSONText,Nothing}=nothing
     meta::JSON.JSONText=JSON.JSONText("{}")
+    listed::Bool=true
 end
 
-# Keep the six-field positional constructor working.
+# Keep the original positional constructors.
 StaticMCPTool(name, handler, title, description, input_schema, annotations) =
     StaticMCPTool(name, handler, title, description, input_schema, annotations, nothing, JSON.JSONText("{}"))
+StaticMCPTool(name, handler, title, description, input_schema, annotations, output_schema, meta) =
+    StaticMCPTool(name, handler, title, description, input_schema, annotations, output_schema, meta, true)
 
 """
     StaticMCPResource(; uri, name, mime_type, text, title=nothing, description=nothing,
@@ -776,7 +781,7 @@ function _static_params_string(s::String, params_start::Int, key::String)::Strin
     end
 end
 
-function _static_write_json_string(io::IO, value::String)
+function _static_write_json_string(io::IO, value::String; in_script::Bool=false)
     print(io, '"')
     for ch in value
         if ch == '"'
@@ -793,6 +798,13 @@ function _static_write_json_string(io::IO, value::String)
             print(io, "\\r")
         elseif ch == '\t'
             print(io, "\\t")
+        elseif in_script && ch == '<'
+            # A literal closing tag ends a script even inside a quoted JS string.
+            print(io, "\\u003c")
+        elseif in_script && ch == '\u2028'
+            print(io, "\\u2028")
+        elseif in_script && ch == '\u2029'
+            print(io, "\\u2029")
         elseif UInt32(ch) < 0x20
             print(io, "\\u00")
             code = UInt8(ch)
@@ -922,12 +934,22 @@ function _static_initialize_result(server::StaticMCPServer, protocol_version::St
     return String(take!(io))
 end
 
-function _static_tools_result(server::StaticMCPServer)::String
+_static_include_tool(::StaticMCPTool, ::StaticMCPRequestContext)::Bool = true
+_static_resource_text(resource::StaticMCPResource, ::StaticMCPRequestContext)::String = resource.text
+
+function _static_tools_result(
+    server::StaticMCPServer,
+    context::StaticMCPRequestContext,
+    tool_filter::F,
+)::String where {F}
     io = IOBuffer()
     print(io, "{\"tools\":[")
-    for index in eachindex(server.tools)
-        index == firstindex(server.tools) || print(io, ',')
-        tool = server.tools[index]
+    emitted = false
+    for tool in server.tools
+        tool.listed || continue
+        tool_filter(tool, context) || continue
+        emitted && print(io, ',')
+        emitted = true
         print(io, "{\"name\":")
         _static_write_json_string(io, tool.name)
         _static_write_string_member(io, "title", tool.title)
@@ -962,12 +984,12 @@ function _static_resources_result(server::StaticMCPServer)::String
     return String(take!(io))
 end
 
-function _static_resource_contents(resource::StaticMCPResource)::String
+function _static_resource_contents(resource::StaticMCPResource, text::String)::String
     io = IOBuffer()
     print(io, "{\"contents\":[{\"uri\":")
     _static_write_json_string(io, resource.uri)
     _static_write_string_member(io, "mimeType", resource.mime_type)
-    _static_write_string_member(io, "text", resource.text)
+    _static_write_string_member(io, "text", text)
     _static_write_object_member(io, "_meta", resource.meta)
     print(io, "}]}")
     return String(take!(io))
@@ -996,7 +1018,8 @@ function _static_session_id(req::HTTP.Request)::String
 end
 
 """
-    handle_static_jsonrpc_request(server::StaticMCPServer, req::HTTP.Request) -> HTTP.Response
+    handle_static_jsonrpc_request(server::StaticMCPServer, req::HTTP.Request;
+                                  tool_filter=..., resource_reader=...) -> HTTP.Response
 
 Answer one JSON-RPC message POSTed to the MCP endpoint. Requests get a JSON
 response; notifications get HTTP 202 with no body. The server handles
@@ -1004,8 +1027,24 @@ response; notifications get HTTP 202 with no body. The server handles
 `resources/read`, and `resources/templates/list` (always empty). Other methods
 get JSON-RPC error -32601. `resources/read` for an unknown uri gets error
 -32002 with the uri in `data`.
+
+The optional callbacks specialize on their concrete types under JuliaC.
+
+- `tool_filter(tool, context)` must return a Boolean. Only permitted tools
+  are listed or callable. A denied call receives the same error as an unknown
+  tool. The `listed` flag only affects discovery.
+- `resource_reader(resource, context)` returns a valid UTF-8 `String` for a
+  registered resource. By default the server returns the stored text.
+
+A callback failure returns JSON-RPC error -32603. Each callback receives a
+`StaticMCPRequestContext` after session and protocol checks.
 """
-function handle_static_jsonrpc_request(server::StaticMCPServer{H}, req::HTTP.Request) where {H}
+function handle_static_jsonrpc_request(
+    server::StaticMCPServer{H},
+    req::HTTP.Request;
+    tool_filter::F=_static_include_tool,
+    resource_reader::G=_static_resource_text,
+) where {H,F,G}
     header_version = String(strip(HTTP.header(req.headers, STATIC_MCP_PROTOCOL_HEADER, "")))
     isempty(header_version) || header_version in server.protocol_versions || return _static_response(
         400,
@@ -1071,17 +1110,26 @@ function handle_static_jsonrpc_request(server::StaticMCPServer{H}, req::HTTP.Req
     elseif rpc.method == "ping"
         return _static_response(200, _static_success(rpc.id, "{}"))
     elseif rpc.method == "tools/list"
-        return _static_response(200, _static_success(rpc.id, _static_tools_result(server)))
+        context = StaticMCPRequestContext(request=req, session_id=session_id)
+        tools = try
+            _static_tools_result(server, context, tool_filter)
+        catch
+            return _static_response(200, _static_error(rpc.id, -32603, "Tool filter failed"))
+        end
+        return _static_response(200, _static_success(rpc.id, tools))
     elseif rpc.method == "tools/call"
         name, arguments = _static_tool_call_params(body, rpc.params_start)
         if isempty(name)
             return _static_response(200, _static_error(rpc.id, -32602, "Invalid tool arguments"))
         end
         index = get(server.tool_indices, name, 0)
-        if index == 0
-            return _static_response(200, _static_error(rpc.id, -32602, "Unknown tool"))
-        end
         context = StaticMCPRequestContext(request=req, session_id=session_id)
+        allowed = try
+            index != 0 && (tool_filter(server.tools[index], context)::Bool)
+        catch
+            return _static_response(200, _static_error(rpc.id, -32603, "Tool filter failed"))
+        end
+        allowed || return _static_response(200, _static_error(rpc.id, -32602, "Unknown tool"))
         result_json = try
             result = server.tools[index].handler(context, arguments)
             _static_tool_result(result)
@@ -1104,7 +1152,15 @@ function handle_static_jsonrpc_request(server::StaticMCPServer{H}, req::HTTP.Req
             200,
             _static_error(rpc.id, -32002, "Resource not found", string("{\"uri\":", _static_json_string(uri), "}")),
         )
-        return _static_response(200, _static_success(rpc.id, _static_resource_contents(server.resources[index])))
+        context = StaticMCPRequestContext(request=req, session_id=session_id)
+        contents_json = try
+            text = resource_reader(server.resources[index], context)::String
+            isvalid(text) || error("invalid UTF-8 resource text")
+            _static_resource_contents(server.resources[index], text)
+        catch
+            return _static_response(200, _static_error(rpc.id, -32603, "Resource reader failed"))
+        end
+        return _static_response(200, _static_success(rpc.id, contents_json))
     end
 
     return _static_response(200, _static_error(rpc.id, -32601, "Method not found"))

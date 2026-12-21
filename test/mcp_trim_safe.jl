@@ -40,6 +40,11 @@ function _trim_server(; stateless::Bool=false, missing_protocol_header::Symbol=:
         meta=ModelContextProtocol.static_ui_tool_meta(_TRIM_WIDGET_URI),
         handler=TrimEchoHandler(),
     )
+    hidden = ModelContextProtocol.StaticMCPTool(
+        name="hidden_echo",
+        handler=TrimEchoHandler(),
+        listed=false,
+    )
     widget = ModelContextProtocol.StaticMCPResource(
         uri=_TRIM_WIDGET_URI,
         name="card",
@@ -48,7 +53,7 @@ function _trim_server(; stateless::Bool=false, missing_protocol_header::Symbol=:
         meta=JSON.JSONText("{\"ui\":{\"prefersBorder\":true}}"),
     )
     return ModelContextProtocol.StaticMCPServer(
-        [tool];
+        [tool, hidden];
         name="Trim Test",
         version="0.1.0",
         description="Static MCP trim workload server.",
@@ -112,9 +117,39 @@ function run_mcp_trim_sample()::Nothing
     _trim_assert(listed.status == 200, "tools/list status")
     listed_body = _body(listed)
     _trim_assert(occursin("\"name\":\"echo\"", listed_body), "tools/list includes echo")
+    _trim_assert(!occursin("\"name\":\"hidden_echo\"", listed_body), "tools/list omits listed=false tools")
     _trim_assert(occursin("\"readOnlyHint\":true", listed_body), "tools/list includes annotations")
     _trim_assert(occursin("\"outputSchema\":{\"type\":\"object\"}", listed_body), "tools/list includes outputSchema")
     _trim_assert(occursin("\"ui/resourceUri\":\"ui://trim/card\"", listed_body), "tools/list includes ui _meta")
+
+    filtered = ModelContextProtocol.handle_static_jsonrpc_request(
+        server,
+        _request("{\"jsonrpc\":\"2.0\",\"id\":31,\"method\":\"tools/list\"}"; session_id);
+        tool_filter=(t, ctx) -> t.name != "echo" && !isempty(ctx.request.target),
+    )
+    _trim_assert(occursin("\"tools\":[]", _body(filtered)), "tool_filter narrows tools/list")
+
+    denied = ModelContextProtocol.handle_static_jsonrpc_request(
+        server,
+        _request("{\"jsonrpc\":\"2.0\",\"id\":32,\"method\":\"tools/call\",\"params\":{\"name\":\"echo\"}}"; session_id);
+        tool_filter=(_, _) -> false,
+    )
+    _trim_assert(occursin("\"code\":-32602", _body(denied)), "filter also applies to tools/call")
+
+    lazy_read = ModelContextProtocol.handle_static_jsonrpc_request(
+        server,
+        _request("{\"jsonrpc\":\"2.0\",\"id\":81,\"method\":\"resources/read\",\"params\":{\"uri\":\"ui://trim/card\"}}"; session_id);
+        resource_reader=(res, ctx) -> ModelContextProtocol.mcp_app_html(
+            app_name="trim-" * res.name,
+            title="Trim " * res.name,
+            body="<main data-target=\"" * ctx.request.target * "\"></main>",
+            css=".card{margin:0}",
+            script="console.log(1);",
+        ),
+    )
+    lazy_body = _body(lazy_read)
+    _trim_assert(occursin("trim-card", lazy_body), "resource_reader renders mcp_app_html lazily")
+    _trim_assert(occursin("data-target=\\\"/v1/mcp\\\"", lazy_body), "resource_reader passes request context")
 
     called = ModelContextProtocol.handle_static_jsonrpc_request(
         server,
