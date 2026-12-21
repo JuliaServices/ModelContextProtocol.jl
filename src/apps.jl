@@ -525,44 +525,146 @@ Serve the returned string via [`register_ui_resource!`](@ref).
 sequence (use `<\\/script>` inside JS strings); an `ArgumentError` is thrown if
 one is found since it would truncate the document in the host iframe.
 """
+const _APP_HEX_DIGITS = b"0123456789abcdef"
+
+function _contains_ascii_ci(haystack::AbstractString, needle::String)::Bool
+    s = String(haystack)
+    nc = ncodeunits(needle)
+    nc == 0 && return true
+    nh = ncodeunits(s)
+    nh < nc && return false
+    limit = nh - nc + 1
+    for i in 1:limit
+        matched = true
+        for j in 1:nc
+            bh = codeunit(s, i + j - 1)
+            if UInt8('A') <= bh <= UInt8('Z')
+                bh += 0x20
+            end
+            bn = codeunit(needle, j)
+            if UInt8('A') <= bn <= UInt8('Z')
+                bn += 0x20
+            end
+            if bh != bn
+                matched = false
+                break
+            end
+        end
+        matched && return true
+    end
+    return false
+end
+
+function _write_script_json_string(io::IOBuffer, value::String)
+    write(io, UInt8('"'))
+    for ch in value
+        if ch == '"'
+            write(io, "\\\"")
+        elseif ch == '\\'
+            write(io, "\\\\")
+        elseif ch == '\b'
+            write(io, "\\b")
+        elseif ch == '\f'
+            write(io, "\\f")
+        elseif ch == '\n'
+            write(io, "\\n")
+        elseif ch == '\r'
+            write(io, "\\r")
+        elseif ch == '\t'
+            write(io, "\\t")
+        elseif ch == '<'
+            # Escape `<` so `</script>` inside config strings can never close the
+            # enclosing `<script>` element.
+            write(io, "\\u003c")
+        elseif ch == '\u2028'
+            write(io, "\\u2028")
+        elseif ch == '\u2029'
+            write(io, "\\u2029")
+        elseif UInt32(ch) < 0x20
+            code = UInt8(ch)
+            write(io, "\\u00")
+            write(io, _APP_HEX_DIGITS[(code >> 4) + 1])
+            write(io, _APP_HEX_DIGITS[(code & 0x0f) + 1])
+        else
+            write(io, ch)
+        end
+    end
+    write(io, UInt8('"'))
+    return nothing
+end
+
+function _write_html_escaped(io::IOBuffer, text::AbstractString)
+    for ch in String(text)
+        if ch == '&'
+            write(io, "&amp;")
+        elseif ch == '<'
+            write(io, "&lt;")
+        elseif ch == '>'
+            write(io, "&gt;")
+        elseif ch == '"'
+            write(io, "&quot;")
+        elseif ch == '\''
+            write(io, "&#39;")
+        else
+            write(io, ch)
+        end
+    end
+    return nothing
+end
+
 function mcp_app_html(; app_name::AbstractString, body::AbstractString,
                       css::AbstractString="", script::AbstractString="",
                       head::AbstractString="",
                       app_version::AbstractString="1.0.0",
                       title::AbstractString=app_name, lang::AbstractString="en",
                       color_scheme::AbstractString="light dark",
-                      init_timeout_ms::Integer=4000)
-    occursin(r"</style"i, css) && throw(ArgumentError("css must not contain a </style> sequence"))
-    for (label, text) in ("script" => script, "body html" => body)
-        occursin(r"</script"i, text) && throw(ArgumentError("$label must not contain a </script> sequence; escape it as <\\/script>"))
-    end
-    config = JSON.json(Dict{String,Any}(
-        "name" => String(app_name),
-        "version" => String(app_version),
-        "protocolVersion" => MCP_APPS_UI_PROTOCOL_VERSION,
-        "initTimeoutMs" => Int(init_timeout_ms),
-    ))
+                      init_timeout_ms::Integer=4000)::String
+    _contains_ascii_ci(css, "</style") &&
+        throw(ArgumentError("css must not contain a </style> sequence"))
+    _contains_ascii_ci(script, "</script") &&
+        throw(ArgumentError("script must not contain a </script> sequence; escape it as <\\/script>"))
+    _contains_ascii_ci(body, "</script") &&
+        throw(ArgumentError("body html must not contain a </script> sequence; escape it as <\\/script>"))
     io = IOBuffer()
-    print(io, "<!doctype html>\n<html lang=\"", lang, "\">\n<head>\n")
-    print(io, "<meta charset=\"utf-8\">\n")
-    print(io, "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n")
-    print(io, "<meta name=\"color-scheme\" content=\"", html_escape(color_scheme), "\">\n")
-    print(io, "<title>", html_escape(title), "</title>\n")
-    isempty(head) || print(io, head, "\n")
-    print(io, "<style>\n", css, "\n</style>\n")
-    print(io, "</head>\n<body>\n", body, "\n")
-    print(io, "<script>\nwindow.__MCP_APP_CONFIG__=", config, ";\n", MCP_APP_BOOTSTRAP_JS, "\n</script>\n")
-    isempty(script) || print(io, "<script>\n", script, "\n</script>\n")
-    print(io, "</body>\n</html>\n")
+    write(io, "<!doctype html>\n<html lang=\"")
+    _write_html_escaped(io, lang)
+    write(io, "\">\n<head>\n<meta charset=\"utf-8\">\n")
+    write(io, "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">\n")
+    write(io, "<meta name=\"color-scheme\" content=\"")
+    _write_html_escaped(io, color_scheme)
+    write(io, "\">\n<title>")
+    _write_html_escaped(io, title)
+    write(io, "</title>\n")
+    if !isempty(head)
+        write(io, String(head))
+        write(io, UInt8('\n'))
+    end
+    write(io, "<style>\n")
+    write(io, String(css))
+    write(io, "\n</style>\n</head>\n<body>\n")
+    write(io, String(body))
+    write(io, "\n<script>\nwindow.__MCP_APP_CONFIG__={\"name\":")
+    _write_script_json_string(io, String(app_name))
+    write(io, ",\"version\":")
+    _write_script_json_string(io, String(app_version))
+    write(io, ",\"protocolVersion\":")
+    _write_script_json_string(io, MCP_APPS_UI_PROTOCOL_VERSION)
+    write(io, ",\"initTimeoutMs\":")
+    print(io, Int(init_timeout_ms))
+    write(io, "};\n")
+    write(io, MCP_APP_BOOTSTRAP_JS)
+    write(io, "\n</script>\n")
+    if !isempty(script)
+        write(io, "<script>\n")
+        write(io, String(script))
+        write(io, "\n</script>\n")
+    end
+    write(io, "</body>\n</html>\n")
     return String(take!(io))
 end
 
-function html_escape(text::AbstractString)
-    return replace(String(text),
-        "&" => "&amp;",
-        "<" => "&lt;",
-        ">" => "&gt;",
-        "\"" => "&quot;",
-        "'" => "&#39;",
-    )
+function html_escape(text::AbstractString)::String
+    io = IOBuffer()
+    _write_html_escaped(io, text)
+    return String(take!(io))
 end

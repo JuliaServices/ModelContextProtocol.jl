@@ -639,6 +639,54 @@ end
     ))["result"]
     @test plain_init["protocolVersion"] == "2025-11-25"
     @test plain_init["capabilities"] == Dict("tools" => Dict("listChanged" => false))
+
+    @testset "listed flag, per-request tool_filter, and lazy resource_reader" begin
+        tools = [
+            ModelContextProtocol.StaticMCPTool(name="public_a", handler=StaticAppHandler("card"), listed=true),
+            ModelContextProtocol.StaticMCPTool(name="public_b", handler=StaticAppHandler("card"), listed=true),
+            ModelContextProtocol.StaticMCPTool(name="hidden_c", handler=StaticAppHandler("card"), listed=false),
+        ]
+        lazy_res = ModelContextProtocol.StaticMCPResource(
+            uri="ui://lazy/widget", name="widget", mime_type=ModelContextProtocol.MCP_APP_HTML_MIME_TYPE,
+            text="", meta=JSON.JSONText("{\"ui\":{\"prefersBorder\":true}}"),
+        )
+        srv = ModelContextProtocol.StaticMCPServer(tools; name="Filtered", version="1",
+            resources=[lazy_res], stateless=true)
+
+        # Default tools/list excludes listed=false tools, but tools/call still invokes them.
+        default_names = [t["name"] for t in static_payload(ModelContextProtocol.handle_static_jsonrpc_request(
+            srv, static_raw_request(static_body("tools/list"))))["result"]["tools"]]
+        @test default_names == ["public_a", "public_b"]
+        hidden_call = static_payload(ModelContextProtocol.handle_static_jsonrpc_request(
+            srv, static_raw_request(static_body("tools/call"; params=Dict("name" => "hidden_c")))))["result"]
+        @test only(hidden_call["content"])["text"] == "card"
+
+        # Per-request tool_filter narrows listed tools without rebuilding the server.
+        filtered_names = [t["name"] for t in static_payload(ModelContextProtocol.handle_static_jsonrpc_request(
+            srv, static_raw_request(static_body("tools/list"));
+            tool_filter=(tool, ctx) -> tool.name == "public_b" && ctx.request.target == "/v1/mcp"))["result"]["tools"]]
+        @test filtered_names == ["public_b"]
+
+        # Lazy resource_reader renders content on demand while preserving protocol errors.
+        rendered = static_payload(ModelContextProtocol.handle_static_jsonrpc_request(
+            srv, static_raw_request(static_body("resources/read"; params=Dict("uri" => "ui://lazy/widget")));
+            resource_reader=(res, ctx) -> "<html>" * res.name * ":" * ctx.request.target * "</html>"))["result"]
+        @test only(rendered["contents"])["text"] == "<html>widget:/v1/mcp</html>"
+        @test only(rendered["contents"])["_meta"] == Dict("ui" => Dict("prefersBorder" => true))
+
+        # Unknown URI still returns -32002 without calling resource_reader; reader errors return -32603.
+        reader_called = Ref(false)
+        missing_lazy = static_payload(ModelContextProtocol.handle_static_jsonrpc_request(
+            srv, static_raw_request(static_body("resources/read"; params=Dict("uri" => "ui://lazy/nope")));
+            resource_reader=(res, ctx) -> (reader_called[] = true; "x")))
+        @test !reader_called[]
+        @test missing_lazy["error"]["code"] == -32002
+
+        failed_lazy = static_payload(ModelContextProtocol.handle_static_jsonrpc_request(
+            srv, static_raw_request(static_body("resources/read"; params=Dict("uri" => "ui://lazy/widget")));
+            resource_reader=(res, ctx) -> error("boom")))
+        @test failed_lazy["error"]["code"] == -32603
+    end
 end
 
 @testset "Static server protocol header policy" begin
@@ -1339,8 +1387,19 @@ end
         # @import stays first in the stylesheet so it remains valid CSS
         @test occursin("<style>\n@import", with_head)
         @test_throws ArgumentError mcp_app_html(app_name="x", body="", script="var a=\"</script>\";")
+        @test_throws ArgumentError mcp_app_html(app_name="x", body="", script="var a=\"</SCRIPT>\";")
         @test_throws ArgumentError mcp_app_html(app_name="x", body="", css="/*</style>*/")
+        @test_throws ArgumentError mcp_app_html(app_name="x", body="", css="/*</STYLE>*/")
         @test_throws ArgumentError mcp_app_html(app_name="x", body="<script>var a=1;</script>")
+        escaped_config = mcp_app_html(
+            app_name="x</script><img onerror=1>",
+            app_version="1.0</script>",
+            body="<main></main>",
+            lang="en\" onload=\"1",
+        )
+        @test !occursin("</script><img", escaped_config)
+        @test occursin("\\u003c/script>", escaped_config)
+        @test occursin("<html lang=\"en&quot; onload=&quot;1\">", escaped_config)
     end
 
     @testset "widget-backed server end to end" begin
