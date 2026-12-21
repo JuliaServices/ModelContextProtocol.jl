@@ -32,8 +32,9 @@ Notifications retain arrival order; bounded legacy request-handler tasks allow
 nested calls and may overlap notifications and other request handlers.
 
 The package also includes a separate server for JuliaC `--trim=safe` builds.
-It serves tools, fixed resources, and MCP Apps metadata, with an optional
-session-free mode. That server intentionally supports only the documented
+It supports request-specific tool filtering, unlisted tools, and on-demand
+text for fixed resource URIs, including MCP Apps widgets rendered by
+`mcp_app_html`. It can also run without sessions. That server intentionally supports only the documented
 `2025-11-25` subset.
 
 ## Validation baseline

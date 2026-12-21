@@ -542,6 +542,9 @@ end
         "p", StaticAppHandler("card"), nothing, nothing, JSON.JSONText("{}"), JSON.JSONText("{}"),
     )
     @test positional_tool.output_schema === nothing && positional_tool.meta.value == "{}"
+    @test positional_tool.listed
+    @test ModelContextProtocol.StaticMCPTool("t", StaticAppHandler("card"), nothing, nothing,
+        JSON.JSONText("{}"), JSON.JSONText("{}"), nothing, JSON.JSONText("{}")).listed
     positional_result = ModelContextProtocol.StaticMCPToolResult("t", JSON.JSONText("null"), false)
     @test positional_result.meta.value == "{}"
 end
@@ -666,6 +669,53 @@ end
             srv, static_raw_request(static_body("tools/list"));
             tool_filter=(tool, ctx) -> tool.name == "public_b" && ctx.request.target == "/v1/mcp"))["result"]["tools"]]
         @test filtered_names == ["public_b"]
+
+        # Discovery and permission are independent. Exercise both without
+        # changing the server between callers.
+        calls = Ref(0)
+        count_call = function (_, _)
+            calls[] += 1
+            return ModelContextProtocol.StaticMCPToolResult(text="ran")
+        end
+        private_tool = ModelContextProtocol.StaticMCPTool(name="private", handler=count_call, listed=false)
+        private_srv = ModelContextProtocol.StaticMCPServer([private_tool]; name="Private", version="1", stateless=true)
+        function filtered_call(filter; name="private", version=ModelContextProtocol.DEFAULT_PROTOCOL_VERSION)
+            req = static_raw_request(static_body("tools/call"; id="r1", params=Dict("name" => name));
+                                     protocol_version=version)
+            return ModelContextProtocol.handle_static_jsonrpc_request(private_srv, req; tool_filter=filter)
+        end
+        denied = filtered_call((_, _) -> false)
+        @test denied.status == 200
+        @test HTTP.header(denied, "Content-Type") == "application/json"
+        @test static_payload(denied)["id"] == "r1"
+        @test static_payload(denied)["error"]["code"] == -32602
+        broken = (_, _) -> error("internal filter details")
+        @test static_payload(filtered_call(broken; name="missing")) == static_payload(denied)
+        failed = filtered_call(broken)
+        @test static_payload(failed)["error"]["code"] == -32603
+        @test !occursin("internal filter details", String(copy(failed.body)))
+        @test filtered_call(broken; version="unsupported").status == 400
+        @test calls[] == 0
+        permitted = filtered_call((t, ctx) -> ctx.request.target == "/v1/mcp" && t.name == "private")
+        @test only(static_payload(permitted)["result"]["content"])["text"] == "ran"
+        @test calls[] == 1
+        for filter in (broken, (_, _) -> nothing)
+            failed_list = ModelContextProtocol.handle_static_jsonrpc_request(
+                srv, static_raw_request(static_body("tools/list")); tool_filter=filter)
+            @test failed_list.status == 200
+            @test static_payload(failed_list)["error"]["code"] == -32603
+        end
+        notification = ModelContextProtocol.handle_static_jsonrpc_request(
+            srv, static_raw_request(JSON.json((; jsonrpc="2.0", method="tools/list"))); tool_filter=broken)
+        @test notification.status == 202
+        @test isempty(notification.body)
+
+        for text in (String(UInt8[0xff]), nothing)
+            invalid = ModelContextProtocol.handle_static_jsonrpc_request(
+                srv, static_raw_request(static_body("resources/read"; params=Dict("uri" => lazy_res.uri)));
+                resource_reader=(_, _) -> text)
+            @test static_payload(invalid)["error"]["code"] == -32603
+        end
 
         # Lazy resource_reader renders content on demand while preserving protocol errors.
         rendered = static_payload(ModelContextProtocol.handle_static_jsonrpc_request(
@@ -1391,6 +1441,15 @@ end
         @test_throws ArgumentError mcp_app_html(app_name="x", body="", css="/*</style>*/")
         @test_throws ArgumentError mcp_app_html(app_name="x", body="", css="/*</STYLE>*/")
         @test_throws ArgumentError mcp_app_html(app_name="x", body="<script>var a=1;</script>")
+        special = "snow 雪 \0 \t \n \r \b \f \\ \" \u2028 \u2029 <"
+        html = mcp_app_html(app_name=special, title="a&b", lang="en", body="", head="<meta name='test'>")
+        config = split(split(html, "window.__MCP_APP_CONFIG__="; limit=2)[2], ";\n"; limit=2)[1]
+        @test JSON.parse(config)["name"] == special
+        @test !occursin('<', config)
+        @test !occursin('\u2028', config) && !occursin('\u2029', config)
+        @test occursin("<title>a&amp;b</title>", html)
+        @test ModelContextProtocol.html_escape("&<>\"'") == "&amp;&lt;&gt;&quot;&#39;"
+        @test_throws ArgumentError mcp_app_html(app_name="test", body="x</ScRiPt>")
         escaped_config = mcp_app_html(
             app_name="x</script><img onerror=1>",
             app_version="1.0</script>",

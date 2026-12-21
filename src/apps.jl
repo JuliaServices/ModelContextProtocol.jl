@@ -493,6 +493,41 @@ window.mcpApp = (function () {
 })();
 """
 
+# The only needles are lowercase ASCII end tags. A byte scan also works in a
+# native widget renderer without requiring the regular-expression runtime.
+function _contains_end_tag(text::AbstractString, tag::String)::Bool
+    bytes = codeunits(String(text))
+    for i in 1:(length(bytes) - ncodeunits(tag) + 1)
+        bytes[i] == UInt8('<') || continue
+        for j in 2:ncodeunits(tag)
+            b = bytes[i + j - 1]
+            UInt8('A') <= b <= UInt8('Z') && (b += 0x20)
+            b == codeunit(tag, j) || break
+            j == ncodeunits(tag) && return true
+        end
+    end
+    return false
+end
+
+function _write_html_escaped(io::IOBuffer, text::AbstractString)
+    for ch in String(text)
+        if ch == '&'
+            write(io, "&amp;")
+        elseif ch == '<'
+            write(io, "&lt;")
+        elseif ch == '>'
+            write(io, "&gt;")
+        elseif ch == '"'
+            write(io, "&quot;")
+        elseif ch == '\''
+            write(io, "&#39;")
+        else
+            write(io, ch)
+        end
+    end
+    return nothing
+end
+
 """
     mcp_app_html(; app_name, body, css="", script="", head="", app_version="1.0.0", title=app_name,
                  lang="en", color_scheme="light dark", init_timeout_ms=4000) -> String
@@ -525,93 +560,6 @@ Serve the returned string via [`register_ui_resource!`](@ref).
 sequence (use `<\\/script>` inside JS strings); an `ArgumentError` is thrown if
 one is found since it would truncate the document in the host iframe.
 """
-const _APP_HEX_DIGITS = b"0123456789abcdef"
-
-function _contains_ascii_ci(haystack::AbstractString, needle::String)::Bool
-    s = String(haystack)
-    nc = ncodeunits(needle)
-    nc == 0 && return true
-    nh = ncodeunits(s)
-    nh < nc && return false
-    limit = nh - nc + 1
-    for i in 1:limit
-        matched = true
-        for j in 1:nc
-            bh = codeunit(s, i + j - 1)
-            if UInt8('A') <= bh <= UInt8('Z')
-                bh += 0x20
-            end
-            bn = codeunit(needle, j)
-            if UInt8('A') <= bn <= UInt8('Z')
-                bn += 0x20
-            end
-            if bh != bn
-                matched = false
-                break
-            end
-        end
-        matched && return true
-    end
-    return false
-end
-
-function _write_script_json_string(io::IOBuffer, value::String)
-    write(io, UInt8('"'))
-    for ch in value
-        if ch == '"'
-            write(io, "\\\"")
-        elseif ch == '\\'
-            write(io, "\\\\")
-        elseif ch == '\b'
-            write(io, "\\b")
-        elseif ch == '\f'
-            write(io, "\\f")
-        elseif ch == '\n'
-            write(io, "\\n")
-        elseif ch == '\r'
-            write(io, "\\r")
-        elseif ch == '\t'
-            write(io, "\\t")
-        elseif ch == '<'
-            # Escape `<` so `</script>` inside config strings can never close the
-            # enclosing `<script>` element.
-            write(io, "\\u003c")
-        elseif ch == '\u2028'
-            write(io, "\\u2028")
-        elseif ch == '\u2029'
-            write(io, "\\u2029")
-        elseif UInt32(ch) < 0x20
-            code = UInt8(ch)
-            write(io, "\\u00")
-            write(io, _APP_HEX_DIGITS[(code >> 4) + 1])
-            write(io, _APP_HEX_DIGITS[(code & 0x0f) + 1])
-        else
-            write(io, ch)
-        end
-    end
-    write(io, UInt8('"'))
-    return nothing
-end
-
-function _write_html_escaped(io::IOBuffer, text::AbstractString)
-    for ch in String(text)
-        if ch == '&'
-            write(io, "&amp;")
-        elseif ch == '<'
-            write(io, "&lt;")
-        elseif ch == '>'
-            write(io, "&gt;")
-        elseif ch == '"'
-            write(io, "&quot;")
-        elseif ch == '\''
-            write(io, "&#39;")
-        else
-            write(io, ch)
-        end
-    end
-    return nothing
-end
-
 function mcp_app_html(; app_name::AbstractString, body::AbstractString,
                       css::AbstractString="", script::AbstractString="",
                       head::AbstractString="",
@@ -619,11 +567,11 @@ function mcp_app_html(; app_name::AbstractString, body::AbstractString,
                       title::AbstractString=app_name, lang::AbstractString="en",
                       color_scheme::AbstractString="light dark",
                       init_timeout_ms::Integer=4000)::String
-    _contains_ascii_ci(css, "</style") &&
+    _contains_end_tag(css, "</style") &&
         throw(ArgumentError("css must not contain a </style> sequence"))
-    _contains_ascii_ci(script, "</script") &&
+    _contains_end_tag(script, "</script") &&
         throw(ArgumentError("script must not contain a </script> sequence; escape it as <\\/script>"))
-    _contains_ascii_ci(body, "</script") &&
+    _contains_end_tag(body, "</script") &&
         throw(ArgumentError("body html must not contain a </script> sequence; escape it as <\\/script>"))
     io = IOBuffer()
     write(io, "<!doctype html>\n<html lang=\"")
@@ -644,11 +592,11 @@ function mcp_app_html(; app_name::AbstractString, body::AbstractString,
     write(io, "\n</style>\n</head>\n<body>\n")
     write(io, String(body))
     write(io, "\n<script>\nwindow.__MCP_APP_CONFIG__={\"name\":")
-    _write_script_json_string(io, String(app_name))
+    _static_write_json_string(io, String(app_name); in_script=true)
     write(io, ",\"version\":")
-    _write_script_json_string(io, String(app_version))
+    _static_write_json_string(io, String(app_version); in_script=true)
     write(io, ",\"protocolVersion\":")
-    _write_script_json_string(io, MCP_APPS_UI_PROTOCOL_VERSION)
+    _static_write_json_string(io, MCP_APPS_UI_PROTOCOL_VERSION; in_script=true)
     write(io, ",\"initTimeoutMs\":")
     print(io, Int(init_timeout_ms))
     write(io, "};\n")

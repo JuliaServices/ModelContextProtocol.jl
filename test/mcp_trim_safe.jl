@@ -129,6 +129,13 @@ function run_mcp_trim_sample()::Nothing
     )
     _trim_assert(occursin("\"tools\":[]", _body(filtered)), "tool_filter narrows tools/list")
 
+    denied = ModelContextProtocol.handle_static_jsonrpc_request(
+        server,
+        _request("{\"jsonrpc\":\"2.0\",\"id\":32,\"method\":\"tools/call\",\"params\":{\"name\":\"echo\"}}"; session_id);
+        tool_filter=(_, _) -> false,
+    )
+    _trim_assert(occursin("\"code\":-32602", _body(denied)), "filter also applies to tools/call")
+
     lazy_read = ModelContextProtocol.handle_static_jsonrpc_request(
         server,
         _request("{\"jsonrpc\":\"2.0\",\"id\":81,\"method\":\"resources/read\",\"params\":{\"uri\":\"ui://trim/card\"}}"; session_id);
