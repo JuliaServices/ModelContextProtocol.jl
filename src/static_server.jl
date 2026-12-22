@@ -1019,7 +1019,8 @@ end
 
 """
     handle_static_jsonrpc_request(server::StaticMCPServer, req::HTTP.Request;
-                                  tool_filter=..., resource_reader=...) -> HTTP.Response
+                                  tool_filter=..., filter_calls=true,
+                                  resource_reader=...) -> HTTP.Response
 
 Answer one JSON-RPC message POSTed to the MCP endpoint. Requests get a JSON
 response; notifications get HTTP 202 with no body. The server handles
@@ -1031,8 +1032,13 @@ get JSON-RPC error -32601. `resources/read` for an unknown uri gets error
 The optional callbacks specialize on their concrete types under JuliaC.
 
 - `tool_filter(tool, context)` must return a Boolean. Only permitted tools
-  are listed or callable. A denied call receives the same error as an unknown
-  tool. The `listed` flag only affects discovery.
+  are listed, and when `filter_calls=true` (the default), only permitted tools
+  are callable; a denied call receives the same error as an unknown tool. The
+  `listed` flag only affects discovery.
+- `filter_calls=false` applies `tool_filter` to `tools/list` only, letting
+  `tools/call` dispatch to registered tool handlers so they can enforce their
+  own authorization (for example, returning scope-specific errors) without
+  pre-parsing the request body.
 - `resource_reader(resource, context)` returns a valid UTF-8 `String` for a
   registered resource. By default the server returns the stored text.
 
@@ -1043,6 +1049,7 @@ function handle_static_jsonrpc_request(
     server::StaticMCPServer{H},
     req::HTTP.Request;
     tool_filter::F=_static_include_tool,
+    filter_calls::Bool=true,
     resource_reader::G=_static_resource_text,
 ) where {H,F,G}
     header_version = String(strip(HTTP.header(req.headers, STATIC_MCP_PROTOCOL_HEADER, "")))
@@ -1125,7 +1132,7 @@ function handle_static_jsonrpc_request(
         index = get(server.tool_indices, name, 0)
         context = StaticMCPRequestContext(request=req, session_id=session_id)
         allowed = try
-            index != 0 && (tool_filter(server.tools[index], context)::Bool)
+            index != 0 && (!filter_calls || (tool_filter(server.tools[index], context)::Bool))
         catch
             return _static_response(200, _static_error(rpc.id, -32603, "Tool filter failed"))
         end

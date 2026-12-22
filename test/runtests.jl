@@ -699,6 +699,40 @@ end
         permitted = filtered_call((t, ctx) -> ctx.request.target == "/v1/mcp" && t.name == "private")
         @test only(static_payload(permitted)["result"]["content"])["text"] == "ran"
         @test calls[] == 1
+
+        # filter_calls=false filters tools/list only so tool handlers can enforce
+        # their own authorization and return domain-specific errors.
+        unfiltered_call = ModelContextProtocol.handle_static_jsonrpc_request(
+            private_srv,
+            static_raw_request(static_body("tools/call"; id="r2", params=Dict("name" => "private")));
+            tool_filter=(_, _) -> false,
+            filter_calls=false,
+        )
+        @test only(static_payload(unfiltered_call)["result"]["content"])["text"] == "ran"
+        @test calls[] == 2
+        # tool_filter is not even invoked on tools/call when filter_calls=false.
+        unfiltered_broken = ModelContextProtocol.handle_static_jsonrpc_request(
+            private_srv,
+            static_raw_request(static_body("tools/call"; id="r3", params=Dict("name" => "private")));
+            tool_filter=broken,
+            filter_calls=false,
+        )
+        @test only(static_payload(unfiltered_broken)["result"]["content"])["text"] == "ran"
+        @test calls[] == 3
+        # Unknown tool names still fail with -32602 when filter_calls=false.
+        unfiltered_missing = ModelContextProtocol.handle_static_jsonrpc_request(
+            private_srv,
+            static_raw_request(static_body("tools/call"; id="r4", params=Dict("name" => "missing")));
+            tool_filter=(_, _) -> false,
+            filter_calls=false,
+        )
+        @test static_payload(unfiltered_missing)["error"]["code"] == -32602
+        # tools/list still applies tool_filter when filter_calls=false.
+        list_still_filtered = [t["name"] for t in static_payload(ModelContextProtocol.handle_static_jsonrpc_request(
+            srv, static_raw_request(static_body("tools/list"));
+            tool_filter=(tool, _) -> tool.name == "public_a",
+            filter_calls=false))["result"]["tools"]]
+        @test list_still_filtered == ["public_a"]
         for filter in (broken, (_, _) -> nothing)
             failed_list = ModelContextProtocol.handle_static_jsonrpc_request(
                 srv, static_raw_request(static_body("tools/list")); tool_filter=filter)
